@@ -455,6 +455,10 @@ class AttachmentsMixin(ConfluenceClient, AttachmentsOperationsProto):
         the minorEdit parameter, which is not available in the
         atlassian-python-api library's attach_file() method.
 
+        On Cloud: uses PUT (creates or updates attachment in one call).
+        On Server/DC: uses POST (create); if file exists, updates via
+        the attachment-specific data endpoint.
+
         Args:
             content_id: The Confluence content ID
             file_path: Full path to the file
@@ -465,6 +469,7 @@ class AttachmentsMixin(ConfluenceClient, AttachmentsOperationsProto):
         Returns:
             Attachment metadata dict if successful, None otherwise
         """
+        file_handle = None
         try:
             # Build the API endpoint URL
             base_url = self.config.url.rstrip("/")
@@ -474,7 +479,8 @@ class AttachmentsMixin(ConfluenceClient, AttachmentsOperationsProto):
             headers = {"X-Atlassian-Token": "nocheck"}
 
             # Prepare multipart form data
-            files = {"file": (filename, open(file_path, "rb"))}
+            file_handle = open(file_path, "rb")
+            files: dict = {"file": (filename, file_handle)}
 
             # Comment must be sent with text/plain content-type for proper encoding
             if comment:
@@ -484,13 +490,63 @@ class AttachmentsMixin(ConfluenceClient, AttachmentsOperationsProto):
             if minor_edit is not None:
                 data["minorEdit"] = str(minor_edit).lower()
 
-            # Use PUT to support creating new versions of existing attachments
-            # PUT will create a new attachment if it doesn't exist, OR create a new
-            # version if an attachment with the same filename already exists
-            response = self.confluence._session.put(
-                url, headers=headers, files=files, data=data
-            )
-            response.raise_for_status()
+            is_cloud = self.config.is_cloud
+
+            if is_cloud:
+                # Cloud: PUT creates or updates attachment in a single call
+                logger.debug("Using PUT for Cloud attachment upload")
+                response = self.confluence._session.put(
+                    url, headers=headers, files=files, data=data
+                )
+                response.raise_for_status()
+            else:
+                # Server/DC: POST for create. If file already exists,
+                # find existing attachment and update it instead.
+                logger.debug("Using POST for Server/DC attachment upload")
+                response = self.confluence._session.post(
+                    url, headers=headers, files=files, data=data
+                )
+
+                # Handle "file already exists" error (HTTP 400 on Server/DC)
+                if response.status_code == 400:
+                    error_data = response.json()
+                    error_msg = error_data.get("message", "")
+                    if "same file name as an existing attachment" in error_msg:
+                        logger.info(
+                            f"Attachment '{filename}' already exists on content {content_id}, "
+                            "finding existing attachment to update"
+                        )
+                        existing_id = self._find_attachment_id(
+                            content_id, filename
+                        )
+                        if existing_id:
+                            # Re-open the file for the update request
+                            file_handle.close()
+                            file_handle = open(file_path, "rb")
+                            files["file"] = (filename, file_handle)
+                            update_url = (
+                                f"{base_url}/rest/api/content/{content_id}"
+                                f"/child/attachment/{existing_id}/data"
+                            )
+                            logger.debug(
+                                f"Updating existing attachment {existing_id} at {update_url}"
+                            )
+                            response = self.confluence._session.post(
+                                update_url,
+                                headers=headers,
+                                files=files,
+                                data=data,
+                            )
+                            response.raise_for_status()
+                        else:
+                            logger.error(
+                                f"Attachment '{filename}' exists but could not find its ID"
+                            )
+                            return None
+                    else:
+                        response.raise_for_status()
+                else:
+                    response.raise_for_status()
 
             # Parse response
             result = response.json()
@@ -502,14 +558,48 @@ class AttachmentsMixin(ConfluenceClient, AttachmentsOperationsProto):
             return result
 
         except Exception as e:
-            logger.error(f"Direct API upload failed: {e}")
+            logger.error(
+                f"Direct API upload failed for '{filename}' to content "
+                f"{content_id}: {e}"
+            )
             return None
         finally:
-            # Close file handles (only for actual file objects, not text fields like comment)
-            if "files" in locals() and "file" in files:
-                file_tuple = files["file"]
-                if len(file_tuple) >= 2 and hasattr(file_tuple[1], "close"):
-                    file_tuple[1].close()
+            if file_handle and not file_handle.closed:
+                file_handle.close()
+
+    def _find_attachment_id(
+        self, content_id: str, filename: str
+    ) -> str | None:
+        """
+        Find the attachment ID for a given filename on a Confluence page.
+
+        Args:
+            content_id: The Confluence content ID
+            filename: The filename to search for
+
+        Returns:
+            Attachment ID string if found, None otherwise
+        """
+        try:
+            base_url = self.config.url.rstrip("/")
+            url = (
+                f"{base_url}/rest/api/content/{content_id}/child/attachment"
+                f"?filename={filename}&expand=version"
+            )
+            response = self.confluence._session.get(url)
+            response.raise_for_status()
+            result = response.json()
+            results = result.get("results", [])
+            if results:
+                attachment_id = results[0].get("id")
+                logger.debug(
+                    f"Found existing attachment '{filename}' with ID {attachment_id}"
+                )
+                return str(attachment_id) if attachment_id else None
+            return None
+        except Exception as e:
+            logger.warning(f"Failed to find existing attachment '{filename}': {e}")
+            return None
 
     def delete_attachment(self, attachment_id: str) -> dict[str, Any]:
         """
